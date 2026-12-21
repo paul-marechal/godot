@@ -66,6 +66,7 @@ public:
 
 	inline static float collision_margin_fraction;
 	inline static float active_edge_threshold_cos;
+	inline static float heightfield_volume_depth;
 
 	inline static JoltJointWorldNode joint_world_node;
 

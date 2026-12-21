@@ -108,6 +108,8 @@ public:
 	/// Setting this value too small can cause ghost collisions with edges, setting it too big can cause depenetration artifacts (objects not depenetrating quickly).
 	/// Valid ranges are between cos(0 degrees) and cos(90 degrees). The default value is cos(5 degrees).
 	float							mActiveEdgeCosThresholdAngle = 0.996195f;	// cos(5 degrees)
+
+	float							mVolumeDepth = 0.0f;
 };
 
 /// A height field shape. Cannot be used as a dynamic object.
@@ -145,6 +147,8 @@ public:
 
 	// See Shape::GetInnerRadius
 	virtual float					GetInnerRadius() const override				{ return 0.0f; }
+
+	inline float					GetVolumeDepth() const						{ return mVolumeDepth; }
 
 	// See Shape::GetMassProperties
 	virtual MassProperties			GetMassProperties() const override;
@@ -372,6 +376,7 @@ private:
 	PhysicsMaterialList				mMaterials;									///< The materials of square at (x, y) is: mMaterials[mMaterialIndices[x + y * (mSampleCount - 1)]]
 	Array<uint8>					mMaterialIndices;							///< Compressed to the minimum amount of bits per material index (mSampleCount - 1) * (mSampleCount - 1) * mNumBitsPerMaterialIndex bits of data
 	uint32							mNumBitsPerMaterialIndex = 0;				///< Number of bits per material index
+	float							mVolumeDepth = 0.0f;
 
 #ifdef JPH_DEBUG_RENDERER
 	/// Temporary rendering data

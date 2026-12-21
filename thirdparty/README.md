@@ -536,6 +536,7 @@ Files extracted from upstream source:
 Patches:
 
 - `0001-backport-upstream-commit-63f2f57.patch` ([GH-121974](https://github.com/godotengine/godot/pull/121974))
+- `0002-heightfield-volume.patch`
 
 
 ## libbacktrace

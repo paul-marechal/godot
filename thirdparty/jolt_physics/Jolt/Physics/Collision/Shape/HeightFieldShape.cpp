@@ -22,6 +22,8 @@
 #include <Jolt/Physics/Collision/CollisionDispatch.h>
 #include <Jolt/Physics/Collision/SortReverseAndStore.h>
 #include <Jolt/Physics/Collision/CollideSoftBodyVerticesVsTriangles.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/Collision/NarrowPhaseStats.h>
 #include <Jolt/Core/Profiler.h>
 #include <Jolt/Core/StringTools.h>
 #include <Jolt/Core/StreamIn.h>
@@ -32,6 +34,7 @@
 #include <Jolt/Geometry/RayTriangle.h>
 #include <Jolt/Geometry/RayAABox.h>
 #include <Jolt/Geometry/OrientedBox.h>
+#include <Jolt/Geometry/EPAPenetrationDepth.h>
 #include <Jolt/ObjectStream/TypeDeclarations.h>
 
 //#define JPH_DEBUG_HEIGHT_FIELD
@@ -41,6 +44,26 @@ JPH_NAMESPACE_BEGIN
 #ifdef JPH_DEBUG_RENDERER
 bool HeightFieldShape::sDrawTriangleOutlines = false;
 #endif // JPH_DEBUG_RENDERER
+
+namespace {
+
+	/// Support function for a triangle extruded along inDown, used for height field volumes
+	struct PrismConvexSupport
+	{
+		PrismConvexSupport(Vec3Arg inV0, Vec3Arg inV1, Vec3Arg inV2, Vec3Arg inDown) : mV0(inV0), mV1(inV1), mV2(inV2), mDown(inDown) { }
+
+		Vec3 GetSupport(Vec3Arg inDirection) const
+		{
+			float d0 = mV0.Dot(inDirection), d1 = mV1.Dot(inDirection), d2 = mV2.Dot(inDirection);
+			Vec3 v = d0 > d1 ? (d0 > d2 ? mV0 : mV2) : (d1 > d2 ? mV1 : mV2);
+			return mDown.Dot(inDirection) > 0.0f ? v + mDown : v;
+		}
+
+		float GetConvexRadius() const { return 0.0f; }
+
+		Vec3 mV0, mV1, mV2, mDown;
+	};
+} // namespace
 
 using namespace HeightFieldShapeConstants;
 
@@ -440,7 +463,8 @@ HeightFieldShape::HeightFieldShape(const HeightFieldShapeSettings &inSettings, S
 	mScale(inSettings.mScale),
 	mSampleCount(((inSettings.mSampleCount + inSettings.mBlockSize - 1) / inSettings.mBlockSize) * inSettings.mBlockSize), // Round sample count to nearest block size
 	mBlockSize(inSettings.mBlockSize),
-	mBitsPerSample(uint8(inSettings.mBitsPerSample))
+	mBitsPerSample(uint8(inSettings.mBitsPerSample)),
+	mVolumeDepth(inSettings.mVolumeDepth)
 {
 	CacheValues();
 
@@ -771,6 +795,7 @@ Ref<HeightFieldShape> HeightFieldShape::Clone() const
 	clone->mMaterials = mMaterials;
 	clone->mMaterialIndices = mMaterialIndices;
 	clone->mNumBitsPerMaterialIndex = mNumBitsPerMaterialIndex;
+	clone->mVolumeDepth = mVolumeDepth;
 
 #ifdef JPH_DEBUG_RENDERER
 	clone->mGeometry = mGeometry;
@@ -1583,7 +1608,7 @@ AABox HeightFieldShape::GetLocalBounds() const
 	else
 	{
 		// Bounding box based on min and max sample height
-		Vec3 bmin = mOffset + mScale * Vec3(0.0f, float(mMinSample), 0.0f);
+		Vec3 bmin = mOffset + mScale * Vec3(0.0f, float(mMinSample), 0.0f) - Vec3(0.0f, mVolumeDepth, 0.0f);
 		Vec3 bmax = mOffset + mScale * Vec3(float(mSampleCount - 1), float(mMaxSample), float(mSampleCount - 1));
 		return AABox(bmin, bmax);
 	}
@@ -2547,6 +2572,137 @@ void HeightFieldShape::sCollideConvexVsHeightField(const Shape *inShape1, const 
 	const ConvexShape *shape1 = static_cast<const ConvexShape *>(inShape1);
 	const HeightFieldShape *shape2 = static_cast<const HeightFieldShape *>(inShape2);
 
+	  if (shape2->GetVolumeDepth() > 0.0f)
+	  {
+		  struct VolumeVisitor : public CollideConvexVsTriangles
+		  {
+			  using CollideConvexVsTriangles::CollideConvexVsTriangles;
+
+			  JPH_INLINE bool             ShouldAbort() const
+			  {
+				  return mCollector.ShouldEarlyOut();
+			  }
+
+			  JPH_INLINE bool             ShouldVisitRangeBlock([[maybe_unused]] int inStackTop) const
+			  {
+				  return true;
+			  }
+
+			  JPH_INLINE int              VisitRangeBlock(Vec4Arg inBoundsMinX, Vec4Arg inBoundsMinY, Vec4Arg inBoundsMinZ, Vec4Arg inBoundsMaxX, Vec4Arg inBoundsMaxY, Vec4Arg inBoundsMaxZ, UVec4
+  &ioProperties, [[maybe_unused]] int inStackTop) const
+			  {
+				  // Extend the blocks downward by the volume depth
+				  Vec4 min_y = inBoundsMinY - Vec4::sReplicate(mVolumeDepth);
+
+				  // Scale the bounding boxes of this node
+				  Vec4 bounds_min_x, bounds_min_y, bounds_min_z, bounds_max_x, bounds_max_y, bounds_max_z;
+				  AABox4Scale(mScale2, inBoundsMinX, min_y, inBoundsMinZ, inBoundsMaxX, inBoundsMaxY, inBoundsMaxZ, bounds_min_x, bounds_min_y, bounds_min_z, bounds_max_x, bounds_max_y, bounds_max_z);
+
+				  // Test which nodes collide
+				  UVec4 collides = AABox4VsBox(mBoundsOf1InSpaceOf2, bounds_min_x, bounds_min_y, bounds_min_z, bounds_max_x, bounds_max_y, bounds_max_z);
+
+				  // Filter out invalid bounding boxes (use the original min Y)
+				  collides = UVec4::sAnd(collides, Vec4::sLessOrEqual(inBoundsMinY, inBoundsMaxY));
+
+				  return CountAndSortTrues(collides, ioProperties);
+			  }
+
+			  JPH_INLINE void             VisitTriangle(uint inX, uint inY, uint inTriangle, Vec3Arg inV0, Vec3Arg inV1, Vec3Arg inV2)
+			  {
+				  SubShapeID triangle_sub_shape_id = mShape2->EncodeSubShapeID(mSubShapeIDCreator2, inX, inY, inTriangle);
+				  CollidePrism(inV0, inV1, inV2, triangle_sub_shape_id);
+			  }
+
+			  void                        CollidePrism(Vec3Arg inV0, Vec3Arg inV1, Vec3Arg inV2, const SubShapeID &inSubShapeID2)
+			  {
+				  // Scale triangle and transform it to the space of 1
+				  Vec3 v0 = mTransform2To1 * (mScale2 * inV0);
+				  Vec3 v1 = mTransform2To1 * (mScale2 * inV1);
+				  Vec3 v2 = mTransform2To1 * (mScale2 * inV2);
+
+				  // Extrusion vector in space of 1
+				  Vec3 down = mTransform2To1.Multiply3x3(mScale2 * Vec3(0.0f, -mVolumeDepth, 0.0f));
+
+				  // Prism bounds vs shape 1 bounds
+				  AABox bbox = AABox::sFromTwoPoints(v0, v1);
+				  bbox.Encapsulate(v2);
+				  bbox.Encapsulate(v0 + down);
+				  bbox.Encapsulate(v1 + down);
+				  bbox.Encapsulate(v2 + down);
+				  if (!bbox.Overlaps(mBoundsOf1))
+					  return;
+
+				  // Surface normal pointing away from the volume
+				  Vec3 triangle_normal = mScaleSign2 * (v1 - v0).Cross(v2 - v0);
+				  float normal_len = triangle_normal.Length();
+				  if (normal_len <= 0.0f)
+					  return; // Degenerate triangle
+				  Vec3 n = triangle_normal / normal_len;
+				  if (n.Dot(down) > 0.0f)
+					  n = -n;
+
+				  // Support functions of shape 1
+				  if (mShape1ExCvxRadius == nullptr)
+					  mShape1ExCvxRadius = mShape1->GetSupportFunction(ConvexShape::ESupportMode::ExcludeConvexRadius, mBufferExCvxRadius, mScale1);
+				  if (mShape1IncCvxRadius == nullptr)
+					  mShape1IncCvxRadius = mShape1->GetSupportFunction(ConvexShape::ESupportMode::IncludeConvexRadius, mBufferIncCvxRadius, mScale1);
+
+				  // GJK: is shape 1 touching the prism (within max separation distance)?
+				  PrismConvexSupport prism(v0, v1, v2, down);
+				  float max_separation_distance = mCollideShapeSettings.mMaxSeparationDistance;
+				  Vec3 penetration_axis = -n, point1, point2;
+				  EPAPenetrationDepth pen_depth;
+				  if (pen_depth.GetPenetrationDepthStepGJK(*mShape1ExCvxRadius, mShape1ExCvxRadius->GetConvexRadius() + max_separation_distance, prism, 0.0f, mCollideShapeSettings.mCollisionTolerance,
+  penetration_axis, point1, point2) == EPAPenetrationDepth::EStatus::NotColliding)
+					  return;
+
+				  // Always resolve along the surface normal: deepest point of shape 1 vs the triangle plane
+				  point1 = mShape1IncCvxRadius->GetSupport(-n);
+				  float penetration_depth = (v0 - point1).Dot(n);
+				  if (-penetration_depth >= mCollector.GetEarlyOutFraction())
+					  return;
+				  point2 = point1 + n * penetration_depth;
+				  penetration_axis = -n;
+
+				  // Convert to world space
+				  point1 = mTransform1 * point1;
+				  point2 = mTransform1 * point2;
+				  Vec3 penetration_axis_world = mTransform1.Multiply3x3(penetration_axis);
+
+				  CollideShapeResult result(point1, point2, penetration_axis_world, penetration_depth, mSubShapeID1, inSubShapeID2, TransformedShape::sGetBodyID(mCollector.GetContext()));
+
+				  // Gather faces
+				  if (mCollideShapeSettings.mCollectFacesMode == ECollectFacesMode::CollectFaces)
+				  {
+					  mShape1->GetSupportingFace(SubShapeID(), -penetration_axis, mScale1, mTransform1, result.mShape1Face);
+
+					  result.mShape2Face.resize(3);
+					  result.mShape2Face[0] = mTransform1 * v0;
+					  result.mShape2Face[1] = mTransform1 * v1;
+					  result.mShape2Face[2] = mTransform1 * v2;
+
+					  // When inside out, we need to swap the triangle winding
+					  if (mScaleSign2 < 0.0f)
+						  std::swap(result.mShape2Face[1], result.mShape2Face[2]);
+				  }
+
+				  JPH_IF_TRACK_NARROWPHASE_STATS(TrackNarrowPhaseCollector track;)
+				  mCollector.AddHit(result);
+			  }
+
+			  const HeightFieldShape *    mShape2;
+			  SubShapeIDCreator           mSubShapeIDCreator2;
+			  float                       mVolumeDepth;
+		  };
+
+		  VolumeVisitor visitor(shape1, inScale1, inScale2, inCenterOfMassTransform1, inCenterOfMassTransform2, inSubShapeIDCreator1.GetID(), inCollideShapeSettings, ioCollector);
+		  visitor.mShape2 = shape2;
+		  visitor.mSubShapeIDCreator2 = inSubShapeIDCreator2;
+		  visitor.mVolumeDepth = shape2->GetVolumeDepth();
+		  shape2->WalkHeightField(visitor);
+		  return;
+	  }
+
 	struct Visitor : public CollideConvexVsTriangles
 	{
 		using CollideConvexVsTriangles::CollideConvexVsTriangles;
@@ -2606,6 +2762,12 @@ void HeightFieldShape::sCollideSphereVsHeightField(const Shape *inShape1, const 
 	JPH_ASSERT(inShape2->GetType() == EShapeType::HeightField);
 	const SphereShape *shape1 = static_cast<const SphereShape *>(inShape1);
 	const HeightFieldShape *shape2 = static_cast<const HeightFieldShape *>(inShape2);
+
+	if (shape2->GetVolumeDepth() > 0.0f)
+	{
+		sCollideConvexVsHeightField(inShape1, inShape2, inScale1, inScale2, inCenterOfMassTransform1, inCenterOfMassTransform2, inSubShapeIDCreator1, inSubShapeIDCreator2, inCollideShapeSettings, ioCollector, inShapeFilter);
+		return;
+	}
 
 	struct Visitor : public CollideSphereVsTriangles
 	{
